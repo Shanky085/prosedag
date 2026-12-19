@@ -3799,3 +3799,40 @@ def test_check_reads_a_file_with_a_bom_like_its_copy_without_one(
         proc = run(str(doc), "check", "--json")
         verdicts.append((proc.returncode, json.loads(proc.stdout)["nodes"]))
     assert verdicts == [(1, 3), (1, 3)]
+
+
+@pytest.mark.parametrize("run", [_run_package_inproc, _run_amalgam_inproc], ids=["package", "amalgam"])
+@pytest.mark.parametrize(
+    ("second_alias", "targets", "keeps_containment"),
+    [
+        (True, ["@X"], True),
+        (False, ["@X"], False),
+        (True, ["@decision:d"], False),
+        (True, ["a.md#@X"], True),
+        (True, ["@X", "@decision:d"], False),
+    ],
+    ids=["ambiguous", "unique", "canonical", "qualified-ambiguous", "also-canonical"],
+)
+def test_workspace_ambiguity_does_not_supersede_containment(
+    run: Callable[..., subprocess.CompletedProcess[str]],
+    tmp_path: Path,
+    second_alias: bool,
+    targets: list[str],
+    keeps_containment: bool,
+) -> None:
+    citations = " ".join(f"[-> {target} (threatens)]" for target in targets)
+    (tmp_path / "a.md").write_text(
+        f"**Decision (D) [@X]:** d.\n\n- **Risk (R):** r {citations}.\n",
+        encoding="utf-8",
+    )
+    alias = " [@X]" if second_alias else ""
+    (tmp_path / "b.md").write_text(f"**Claim (Other){alias}:** o.\n", encoding="utf-8")
+
+    exported = json.loads(run(str(tmp_path), "export", "--format", "json").stdout)
+    containment = ["@decision:d", "@risk:r", "threatened_by"]
+    assert (containment in exported["edges"]) is keeps_containment
+    if keeps_containment:
+        assert ["@risk:r", "@X", "threatens"] in exported["edges"]
+        report = json.loads(run(str(tmp_path), "check", "--json").stdout)
+        assert any(f["code"] == "E_AMBIGUOUS_TARGET" for f in report["findings"])
+        assert report["orphans"] == ["@claim:other"]

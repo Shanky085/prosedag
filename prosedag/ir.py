@@ -87,6 +87,12 @@ class GraphIR:
     )  # F6 [cross-boundary-edge] subset of edges
     relation_classes: dict[str, str] = field(default_factory=dict)  # relation → causal | flow
 
+    # A local alias can stop binding when another file declares it. Keep
+    # alias-only supersessions for in-memory merging, not in the wire format.
+    _alias_supersessions: dict[tuple[str, str, str], set[str]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
     def to_json(self) -> str:
         return json.dumps(
             {
@@ -245,10 +251,22 @@ def merge(irs: list[GraphIR]) -> GraphIR:
         for target, sites in _refs(ir).items():
             merged.refs.setdefault(target, []).extend(sites)
         merged.cross_edges.extend(_cross_edges(ir))
+        merged._alias_supersessions.update(getattr(ir, "_alias_supersessions", {}))
         for rel, cls in _relation_classes(ir).items():
             if merged.relation_classes.get(rel) != "causal":
                 merged.relation_classes[rel] = cls  # causal wins a disagreement
+    _restore_ambiguous_containment(merged)
     return merged
+
+
+def _restore_ambiguous_containment(ir: GraphIR) -> None:
+    if not ir._alias_supersessions:
+        return
+    resolver = build_resolver(ir)
+    for edge, aliases in list(ir._alias_supersessions.items()):
+        if aliases.isdisjoint(resolver):
+            ir.edges.append(edge)
+            del ir._alias_supersessions[edge]
 
 
 @dataclass

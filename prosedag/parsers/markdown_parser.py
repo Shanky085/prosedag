@@ -539,7 +539,7 @@ class _ScopeStack:
         self.containment_rules = containment_rules
         self.stack: list[_StackFrame] = []
         self.pending: list[_Candidate] = []
-        self.explicit_pairs: set[tuple[str, str]] = set()
+        self.explicit_pairs: dict[tuple[str, str], set[str]] = {}
         self.node_parents: dict[str, str] = {}
 
     def current_parent(self) -> _StackFrame | None:
@@ -563,9 +563,9 @@ class _ScopeStack:
         parent = self.current_parent()
         return parent.node_id if parent else None
 
-    def record_explicit_edge(self, source: str, target: str) -> None:
-        self.explicit_pairs.add((source, target))
-        self.explicit_pairs.add((target, source))
+    def record_explicit_edge(self, source: str, target: str, name: str) -> None:
+        self.explicit_pairs.setdefault((source, target), set()).add(name)
+        self.explicit_pairs.setdefault((target, source), set()).add(name)
 
     def _attach(self, node_id: str, node_type: str, line: int) -> None:
         """Buffer the containment candidate from the current parent.
@@ -678,19 +678,19 @@ class _ScopeStack:
         ):
             self.stack.pop()
 
-    def on_document_end(self) -> list[tuple[str, str, str]]:
-        """Commit the containment candidates (S9 [supersession]).
-
-        Nothing is committed earlier: a citation later in the document can still
-        supersede a candidate, so the check runs once every citation is known.
-        """
-        emitted = [
-            (c.parent_id, c.child_id, c.relation)
-            for c in self.pending
-            if (c.parent_id, c.child_id) not in self.explicit_pairs
-        ]
+    def on_document_end(self, ir: GraphIR) -> None:
+        """Commit the containment candidates (S9 [supersession])."""
+        for candidate in self.pending:
+            parent, child = candidate.parent_id, candidate.child_id
+            edge = (parent, child, candidate.relation)
+            names = self.explicit_pairs.get((parent, child))
+            if not names:
+                ir.edges.append(edge)
+            elif names.isdisjoint((parent, child)):
+                # A workspace can invalidate a local binding when two files
+                # declare the same alias, without affecting canonical citations.
+                ir._alias_supersessions[edge] = names
         self.pending = []
-        return emitted
 
 
 # ---------------------------------------------------------------------------
@@ -1620,11 +1620,10 @@ class _DocumentWalker:
                 symbol_table[a] = next(iter(owners))
         return symbol_table
 
-    def resolve(self, tgt: str) -> str:
-        # Bound as validate_workspace binds it: file qualifier dropped, then
-        # the alias resolved, so 'this.md#@ALIAS' supersedes too (S9 [supersession]).
-        name = _split_target(tgt)[1]
-        return self.symbol_table.get(name, name)
+    def _record_explicit_edge(self, source: str, target: str) -> None:
+        # Ignore the file part here as before: validation checks provenance.
+        name = _split_target(target)[1]
+        self.scope.record_explicit_edge(source, self.symbol_table.get(name, name), name)
 
     def add_node(
         self,
@@ -1675,7 +1674,7 @@ class _DocumentWalker:
             self.ir.refs.setdefault(tgt, []).append((line + offset, src))
             if rel:
                 self.ir.edges.append((src, tgt, rel))
-                self.scope.record_explicit_edge(src, self.resolve(tgt))
+                self._record_explicit_edge(src, tgt)
 
     def walk(self) -> GraphIR:
         """Walk the tokens, then run the end-of-document steps."""
@@ -1841,7 +1840,7 @@ class _DocumentWalker:
             rel26, raw_tgt26 = m26.group(1), m26.group(2)
             ir.edges.append((src, raw_tgt26, rel26))
             ir.cross_edges.append((src, raw_tgt26, rel26))
-            self.scope.record_explicit_edge(src, self.resolve(raw_tgt26))
+            self._record_explicit_edge(src, raw_tgt26)
         # F7 [metadata-line] (S18 [metadata-grammar]): the same lines as F6, on the node an
         # F6 edge on the line would come from; the first value of a key is kept.
         meta_lines = meta_line_matches(tok.content, lazy, inert) if in_edge_block else []
@@ -1875,7 +1874,7 @@ class _DocumentWalker:
         check_alias_collisions(self.declared)
 
         # Flush remaining candidates at EOF (S8 [scope-stack])
-        ir.edges.extend(scope.on_document_end())
+        scope.on_document_end(ir)
 
         # Populate structural index on NodeAttr (S15 [data-model])
         children_map: dict[str, list[str]] = {}
